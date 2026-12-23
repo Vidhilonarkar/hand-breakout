@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hand Breakout</title>
+<style>
+  :root { --bg:#0e1117; --fg:#e6edf3; --accent:#4cc9f0; --muted:#8b949e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif;
+         display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:100vh; }
+  #wrap { position:relative; width:640px; max-width:100%; }
+  #game { width:100%; height:auto; background:#161b22; border:2px solid #30363d; border-radius:10px; display:block; }
+  #cam { position:absolute; right:8px; bottom:8px; width:160px; height:120px; border:2px solid var(--accent);
+         border-radius:8px; background:#000; opacity:.9; }
+  #loader { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+            background:rgba(14,17,23,.94); border-radius:10px; text-align:center; padding:24px; z-index:5; }
+  #loader.hidden { display:none; }
+  .spinner { width:36px; height:36px; border:4px solid #30363d; border-top-color:var(--accent);
+             border-radius:50%; animation:spin 1s linear infinite; margin-bottom:14px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  #hint { color:var(--muted); font-size:14px; margin-top:12px; text-align:center; max-width:640px; padding:0 12px; }
+  button { background:var(--accent); color:#04141a; border:0; padding:10px 18px; border-radius:8px;
+           font-weight:600; cursor:pointer; margin-top:12px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="640" height="480"></canvas>
+  <canvas id="cam" width="160" height="120"></canvas>
+  <div id="loader">
+    <div class="spinner" id="spin"></div>
+    <div id="loadMsg">Loading hand-tracking model…</div>
+    <button id="mouseBtn" style="display:none">Play with mouse instead</button>
+  </div>
+</div>
+<p id="hint">Move your index finger left/right to steer the paddle. Pinch thumb + index finger to launch / restart. Good lighting helps.</p>
+<video id="video" playsinline muted style="display:none"></video>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core@4.22.0/dist/tf-core.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter@4.22.0/dist/tf-converter.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@4.22.0/dist/tf-backend-webgl.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/hand-pose-detection@2.0.1/dist/hand-pose-detection.min.js"></script>
+
+<script>
+// ---------- Elements & constants ----------
+const video = document.getElementById('video');
+const gameCanvas = document.getElementById('game'), g = gameCanvas.getContext('2d');
+const camCanvas = document.getElementById('cam'), c = camCanvas.getContext('2d');
+const loader = document.getElementById('loader'), loadMsg = document.getElementById('loadMsg');
+const W = gameCanvas.width, H = gameCanvas.height;
+
+const SMOOTH = 0.3;          // EMA weight for new sample (pos = pos*0.7 + new*0.3)
+const MARGIN = 0.15;         // ignore outer 15% each side -> central 70% of the frame
+const PINCH_RATIO = 0.28;    // thumb-index distance / palm size
+
+// ---------- Input state (written by tracking, read by game) ----------
+const input = { x: 0.5, pinch: false, handVisible: false, mouseMode: false };
+
+// ---------- Game state ----------
+const paddle = { w: 100, h: 12, x: W / 2 - 50, y: H - 30 };
+const ball = { x: W / 2, y: paddle.y - 8, r: 7, dx: 0, dy: 0 };
+const COLS = 8, ROWS = 5, BW = 68, BH = 20, BP = 8, BOX = 22, BOY = 50;
+let bricks, score, lives, state = 'ready', lastPinch = false, pinchCooldown = 0;
+const colors = ['#f72585', '#b5179e', '#7209b7', '#4361ee', '#4cc9f0'];
+
+function resetGame() {
+  bricks = [];
+  for (let r = 0; r < ROWS; r++)
+    for (let col = 0; col < COLS; col++)
+      bricks.push({ x: BOX + col * (BW + BP), y: BOY + r * (BH + BP), alive: true, color: colors[r] });
+  score = 0; lives = 3; state = 'ready';
+}
+function launch() {
+  const speed = 5 + Math.min(score / 100, 3);   // difficulty scaling
+  const a = (Math.random() * 0.6 - 0.3);
+  ball.dx = speed * Math.sin(a); ball.dy = -speed * Math.cos(a);
+  state = 'playing';
+}
+
+// ---------- Update (independent of ML detection) ----------
+function update() {
+  const targetX = input.x * W - paddle.w / 2;
+  paddle.x += (targetX - paddle.x) * 0.5;
+  paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
+
+  // pinch rising edge -> action
+  if (pinchCooldown > 0) pinchCooldown--;
+  if (input.pinch && !lastPinch && pinchCooldown === 0) {
+    pinchCooldown = 30;
+    if (state === 'ready') launch();
+    else if (state === 'over' || state === 'won') resetGame();
+  }
+  lastPinch = input.pinch;
+
+  if (state === 'ready') { ball.x = paddle.x + paddle.w / 2; ball.y = paddle.y - ball.r - 1; return; }
+  if (state !== 'playing') return;
+
+  ball.x += ball.dx; ball.y += ball.dy;
+  if (ball.x < ball.r) { ball.x = ball.r; ball.dx *= -1; }
+  if (ball.x > W - ball.r) { ball.x = W - ball.r; ball.dx *= -1; }
+  if (ball.y < ball.r) { ball.y = ball.r; ball.dy *= -1; }
+
+  // paddle collision: angle depends on hit position
+  if (ball.dy > 0 && ball.y + ball.r >= paddle.y && ball.y + ball.r <= paddle.y + paddle.h + 8 &&
+      ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
+    const hit = (ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2);
+    const speed = Math.hypot(ball.dx, ball.dy);
+    const angle = hit * (Math.PI / 3);
+    ball.dx = speed * Math.sin(angle); ball.dy = -speed * Math.cos(angle);
+  }
+
+  // brick collisions
+  for (const b of bricks) {
+    if (!b.alive) continue;
+    if (ball.x + ball.r > b.x && ball.x - ball.r < b.x + BW && ball.y + ball.r > b.y && ball.y - ball.r < b.y + BH) {
+      b.alive = false; ball.dy *= -1; score += 10; break;
+    }
+  }
+  if (bricks.every(b => !b.alive)) state = 'won';
+
+  if (ball.y - ball.r > H) {
+    lives--;
+    if (lives <= 0) state = 'over'; else state = 'ready';
+  }
+}
+
+// ---------- Render ----------
+function center(text, y, size, color) {
+  g.fillStyle = color; g.font = `bold ${size}px system-ui`; g.textAlign = 'center'; g.fillText(text, W / 2, y);
+}
+function draw() {
+  g.clearRect(0, 0, W, H);
+  for (const b of bricks) if (b.alive) { g.fillStyle = b.color; g.fillRect(b.x, b.y, BW, BH); }
+  g.fillStyle = '#e6edf3'; g.fillRect(paddle.x, paddle.y, paddle.w, paddle.h);
+  g.beginPath(); g.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2); g.fillStyle = '#4cc9f0'; g.fill();
+  g.textAlign = 'left'; g.fillStyle = '#e6edf3'; g.font = '16px system-ui';
+  g.fillText('Score: ' + score, 12, 28);
+  g.textAlign = 'right'; g.fillText('Lives: ' + '♥'.repeat(lives), W - 12, 28);
+  if (!input.handVisible && !input.mouseMode) center('Show your hand to the camera', H / 2 + 60, 18, '#f9c74f');
+  if (state === 'ready') center(input.mouseMode ? 'Click to launch' : 'Pinch to launch', H / 2 + 30, 22, '#e6edf3');
+  if (state === 'over') { center('GAME OVER', H / 2, 40, '#f72585'); center(input.mouseMode ? 'Click to restart' : 'Pinch to restart', H / 2 + 36, 20, '#e6edf3'); }
+  if (state === 'won') { center('YOU WIN!', H / 2, 40, '#4cc9f0'); center(input.mouseMode ? 'Click to restart' : 'Pinch to restart', H / 2 + 36, 20, '#e6edf3'); }
+}
+function gameLoop() { update(); draw(); requestAnimationFrame(gameLoop); }
+
+// ---------- Hand tracking ----------
+const CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+                     [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+function drawCam(hand) {
+  c.save(); c.translate(camCanvas.width, 0); c.scale(-1, 1);
+  c.drawImage(video, 0, 0, camCanvas.width, camCanvas.height); c.restore();
+  if (!hand) return;
+  const sx = camCanvas.width / video.videoWidth, sy = camCanvas.height / video.videoHeight;
+  const k = hand.keypoints;   // already mirrored because flipHorizontal: true
+  c.strokeStyle = '#4cc9f0'; c.lineWidth = 2;
+  for (const [a, b] of CONNECTIONS) { c.beginPath(); c.moveTo(k[a].x * sx, k[a].y * sy); c.lineTo(k[b].x * sx, k[b].y * sy); c.stroke(); }
+  c.fillStyle = '#f72585';
+  for (const p of k) { c.beginPath(); c.arc(p.x * sx, p.y * sy, 2.5, 0, 7); c.fill(); }
+}
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function processHand(hand) {
+  const k = hand.keypoints;
+  const nx = k[8].x / video.videoWidth;                                  // index fingertip, mirrored
+  const mapped = Math.max(0, Math.min(1, (nx - MARGIN) / (1 - 2 * MARGIN)));  // calibration
+  input.x = input.x * (1 - SMOOTH) + mapped * SMOOTH;                    // smoothing (EMA)
+  const palm = dist(k[0], k[9]) || 1;                                    // scale-invariant pinch
+  input.pinch = dist(k[4], k[8]) / palm < PINCH_RATIO;
+  input.handVisible = true;
+}
+
+async function startTracking() {
+  const detector = await handPoseDetection.createDetector(
+    handPoseDetection.SupportedModels.MediaPipeHands,
+    { runtime: 'mediapipe', modelType: 'lite', maxHands: 1,
+      solutionPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240' });
+  loader.classList.add('hidden');
+  let busy = false;
+  async function loop() {
+    if (!busy && video.readyState >= 2) {
+      busy = true;
+      try {
+        const hands = await detector.estimateHands(video, { flipHorizontal: true });
+        if (hands.length) { processHand(hands[0]); drawCam(hands[0]); }
+        else { input.handVisible = false; input.pinch = false; drawCam(null); }
+      } catch (e) { console.error(e); }
+      busy = false;
+    }
+    requestAnimationFrame(loop);
+  }
+  loop();
+}
+
+// ---------- Mouse fallback ----------
+function enableMouse() {
+  input.mouseMode = true; loader.classList.add('hidden'); camCanvas.style.display = 'none';
+  document.getElementById('hint').textContent = 'Mouse mode: move the mouse to steer, click to launch / restart.';
+  gameCanvas.addEventListener('mousemove', e => {
+    const r = gameCanvas.getBoundingClientRect(); input.x = (e.clientX - r.left) / r.width;
+  });
+  gameCanvas.addEventListener('mousedown', () => { input.pinch = true; setTimeout(() => input.pinch = false, 80); });
+}
+function fail(msg) {
+  document.getElementById('spin').style.display = 'none';
+  loadMsg.textContent = msg;
+  const b = document.getElementById('mouseBtn'); b.style.display = 'inline-block'; b.onclick = enableMouse;
+}
+
+// ---------- Boot ----------
+(async function init() {
+  resetGame(); gameLoop();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return fail('Camera API unavailable. Serve this page over HTTPS or localhost.');
+  }
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+    await video.play();
+  } catch (e) {
+    return fail('Camera access was denied or no camera was found.');
+  }
+  try {
+    await tf.setBackend('webgl'); await tf.ready();
+    await startTracking();
+  } catch (e) {
+    console.error(e); fail('Could not load the hand-tracking model. Check your connection.');
+  }
+})();
+</script>
+</body>
+</html>
